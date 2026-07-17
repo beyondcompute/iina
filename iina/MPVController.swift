@@ -28,11 +28,11 @@ fileprivate let no_str = "no"
 /// | debug | debug messages |
 /// | trace | very noisy debug messages |
 /// - Important: The mpv event system uses an event queue of limited size. If events are not read quickly enough the queue can
-///     overflow and silently discard events. Loss of events can trigger severe malfunctions. IINA's ability to include mpv log messages
-///     in the IINA log file relies up the mpv `MPV_EVENT_LOG_MESSAGE` event. There is a danger that mpv will emit log messages
-///     at a rate that exceeds IINA's ability to empty the event queue before it overflows. For this reason IINA intentionally limits the
-///     mpv log level to `warn`. If you change the lecel to debug a problem be aware that the event queue could overflow and drop
-///     events resulting in odd behavior.
+///     overflow resulting in events being dropped. Loss of events can trigger severe malfunctions. IINA's ability to include mpv log
+///     messages in the IINA log file relies up the mpv `MPV_EVENT_LOG_MESSAGE` event. There is a danger that mpv will emit log
+///     messages at a rate that exceeds IINA's ability to empty the event queue before it overflows. For this reason IINA intentionally
+///     limits the mpv log level to `warn`. If you change the level to debug a problem be aware that the event queue could overflow
+///     and drop events resulting in odd behavior.
 fileprivate let MPVLogLevel = "warn"
 fileprivate let logLevelMap: [String: Logger.Level] = ["fatal": .error,
                                                        "error": .error,
@@ -98,14 +98,15 @@ class MPVController: NSObject {
   /// [DispatchQueue](https://developer.apple.com/documentation/dispatch/dispatchqueue) for reading `mpv`
   /// events.
   /// - Important: The mpv event system uses an event queue of limited size. If events are not read quickly enough with
-  ///     `mpv_wait_event` the queue can overflow and silently discard events. IINA can recover from the loss of some types of
-  ///     mpv events, but certain mpv events are critical. If a critical event is silently discarded IINA will experience severe
+  ///     `mpv_wait_event` the queue can overflow resulting in events being dropped. IINA can recover from the loss of some
+  ///     types of mpv events, but certain mpv events are critical. If a critical event is discarded IINA will experience severe
   ///     malfunctions. For this reason this queue _must only_ be used for reading events. This also means processing of events
   ///     _must not be performed_ using this queue unless the work required can _always_ be accomplished _quickly_. Otherwise
   ///     processing _must be_ queued to another dispatch queue.
   /// - Important: To avoid using locking to prevent data races the convention is that processing involving data used by the UI is
   ///     never performed while running on this queue's thread and instead is queued for processing by the main thread .
-  lazy var queue = DispatchQueue(label: "com.colliderli.iina.controller", qos: .userInitiated)
+  private lazy var queue = DispatchQueue(label: "com.colliderli.iina.controller",
+                                         qos: .userInitiated)
 
   unowned let player: PlayerCore
 
@@ -843,7 +844,7 @@ class MPVController: NSObject {
   // Set property
   func setFlag(_ name: String, _ flag: Bool, level: Logger.Level = .debug) {
     log("Set property: \(name)=\(flag)", level: level)
-    var data: Int = flag ? 1 : 0
+    var data: Int32 = flag ? 1 : 0
     mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &data)
   }
 
@@ -885,7 +886,7 @@ class MPVController: NSObject {
   }
 
   func getFlag(_ name: String) -> Bool {
-    var data = Int64()
+    var data = Int32()
     mpv_get_property(mpv, name, MPV_FORMAT_FLAG, &data)
     return data > 0
   }
@@ -1104,7 +1105,13 @@ class MPVController: NSObject {
       let userData = event.pointee.reply_userdata
       let hookEvent = event.pointee.data.bindMemory(to: mpv_event_hook.self, capacity: 1).pointee
       let hookID = hookEvent.id
-      guard let hook = $hooks.withLock({ $0[userData] }) else { break }
+      guard let hook = $hooks.withLock({ $0[userData] }) else {
+        // Hook not found, probably because it's from an unloaded plugin.
+        // Still need to call hook_continue otherwise it will stuck.
+        log("Hook \(hookID) not found", level: .warning)
+        mpv_hook_continue(self.mpv, hookID)
+        break
+      }
       hook.call {
         mpv_hook_continue(self.mpv, hookID)
       }
@@ -1182,6 +1189,9 @@ class MPVController: NSObject {
       // not leave this to the PlayerCore function and handle this now before calling fileEnded.
       if !dueToStopCommand, Preference.bool(for: .pauseWhenOpen) {
         setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
+        // Normally a log message is emitted before calling mpv, but in this case, due to the race
+        // condition, playback must be paused as soon as possible, so logging is done afterward.
+        log("Pausing playback because \"pause when media is opened\" is enabled")
       }
       DispatchQueue.main.async { self.player.fileEnded(dueToStopCommand) }
 
@@ -1202,6 +1212,18 @@ class MPVController: NSObject {
         }
         DispatchQueue.main.async { self.player.screenshotCallback() }
       }
+
+    case MPV_EVENT_QUEUE_OVERFLOW:
+      // The mpv event system uses an event queue of limited size. If events are not read quickly
+      // enough the queue can overflow resulting in events being dropped. This event indicates the
+      // ringbuffer overflowed and at least one event was dropped. IINA can recover from the loss of
+      // some types of mpv events, but certain mpv events are critical. If a critical event is
+      // discarded IINA will experience severe malfunctions. For this reason most of the work of
+      // processing an event is dispatched to other queues so that MPVController can move on to
+      // reading the next event. This event indicates something went wrong and IINA failed to read
+      // events fast enough. As IINA has been ignoring this event we don't know if this has been
+      // occurring. For now log this as an error. May want to switch to an alert in the future.
+      log("Critical failure, mpv events lost, queue overflowed", level: .error)
 
     default: break
       // let eventName = String(cString: mpv_event_name(eventId))

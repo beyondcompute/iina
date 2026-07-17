@@ -87,30 +87,48 @@ class PlayerCore: NSObject {
   }
   
   /**
-   Depending on the `alwaysOpenInNewWindow` pref, opens the URLs in a single window, or multiple windows.
+   Opens the URLs in the right window or windows, depending on user settings.
 
    - Returns: `nil` if no further action is needed, like opened a BD Folder; otherwise the
    count of playable files.
    */
   @discardableResult
-  static func openURLs(
-    _ urls: [URL],
-    preferredCore: PlayerCore? = nil,
-    inverseOpenInNewWindowPref: Bool = false
-  ) -> Int? {
-    let shouldOpenInSeparateWindows = Preference.bool(for: .alwaysOpenInNewWindow) != inverseOpenInNewWindowPref
-
-    if shouldOpenInSeparateWindows {
-      // open each url in its own window. accumulate the return values
-      return urls.reduce(nil) { currentReturnValue, url in
-        if let openResult = newPlayerCore.openURLs([url]) {
-          return (currentReturnValue ?? 0) + openResult
-        }
-        return currentReturnValue
-      }
+  static func openURLs(_ urls: [URL]) -> Int? {
+    let openInCurrentWindow = !Preference.bool(for: .alwaysOpenInNewWindow)
+    if openInCurrentWindow {
+      // open all urls in the active window if any (or, all in one new window)
+      return activeOrNew.openURLs(urls)
+    } else if
+      urls.count > 1,
+      Preference.bool(for: .groupSimultaneousOpensInPlaylist)
+    {
+      // create new window, open all urls in that window
+      // this purposefully ignores `allowDuplicatePlayers`
+      return newPlayerCore.openURLs(urls)
     } else {
-      // open all urls in the same playlist
-      return (preferredCore ?? activeOrNew).openURLs(urls)
+      // open each url in its own new window. accumulate the return values
+      return urls.reduce(nil) { currentReturnValue, url in
+        // skip if url is already open in some player
+        if !Preference.bool(for: .allowDuplicatePlayers) {
+          let activePlayerCores = playerCores.filter { $0.info.state != .idle }
+          let relevantActivePlayerCore = activePlayerCores.first { $0.info.currentURL == url }
+          
+          if let relevantActivePlayerCore {
+            relevantActivePlayerCore.mainWindow.window?.makeKeyAndOrderFront(nil)
+            return currentReturnValue
+          }
+        }
+
+        // open url, combine open result into return value
+        let openResult = newPlayerCore.openURLs([url])
+
+        return
+          if let openResult {
+            (currentReturnValue ?? 0) + openResult
+          } else {
+            currentReturnValue
+          }
+      }
     }
   }
 
@@ -277,6 +295,12 @@ class PlayerCore: NSObject {
     abLoopA != 0 && abLoopB != 0 && mpv.getString(MPVOption.PlaybackControl.abLoopCount) != "0"
   }
 
+  /// Whether to auto load files when opening the URL given in `pendingUrl`.
+  private var pendingAutoLoad = false
+
+  /// URL to open once an outstanding mpv stop command completes.
+  private var pendingUrl: URL?
+
   let playerNumber: Int
 
   static var keyBindings: [String: KeyMapping] = [:]
@@ -345,11 +369,28 @@ class PlayerCore: NSObject {
       log("empty file path or url", level: .error)
       return
     }
-    log("Open URL: \(url.absoluteString)")
-    let isNetwork = !url.isFileURL || url.pathExtension.starts(with: "m3u")
-    if isNetwork {
-      currentWindow?.close()
+    guard info.state != .stopping else {
+      // The mpv core is currently processing an asynchronous stop command. To avoid the complexity
+      // of coordinating two mpv commands executing at the same time, wait until the stop command
+      // finishes and the core becomes idle before sending the loadfile command. The stop command
+      // normally does not take long to complete, so this should not be noticeable to the user.
+      log("Waiting for stop command to finish before opening: \(url.absoluteString)")
+      pendingAutoLoad = shouldAutoLoad
+      pendingUrl = url
+      return
     }
+    let isNetwork = !url.isFileURL || url.pathExtension.starts(with: "m3u")
+    if isNetwork, info.state != .idle, let currentWindow {
+      // Replace the player window with the loading window. Closing the player window will result in
+      // an asynchronous stop command being sent to mpv. As described above, delay sending the
+      // loadfile command until the stop command finishes.
+      log("Closing window before opening: \(url.absoluteString)")
+      pendingAutoLoad = shouldAutoLoad
+      pendingUrl = url
+      currentWindow.close()
+      return
+    }
+    log("Open URL: \(url.absoluteString)")
     if shouldAutoLoad {
       info.shouldAutoLoadFiles = true
     }
@@ -451,7 +492,17 @@ class PlayerCore: NSObject {
     }
   }
 
-
+  /// Open the given media in the main window.
+  /// - Important: This method will ensure playback is paused before running the load command. If playback is not paused, audio
+  ///     can start playing before video is shown. This is most noticeable with high resolution videos encoded with newer high
+  ///     compression codecs (such as AV1), when running on older Macs that lack support for hardware decoding of the codec
+  ///     used. Playback will be started once the video has been loaded and the size of the video is known (unless the "Pause"
+  ///     setting is enabled under "When media is opened"). Playback is only paused before loading when media is manually opened
+  ///     by the user in order to not disrupt gapless audio.
+  /// - Parameters:
+  ///   - path: Path to the media to open.
+  ///   - url: URL of the media to open.
+  ///   - isNetwork: Whether the media must be streamed over the network.
   private func openMainWindow(path: String, url: URL, isNetwork: Bool) {
     log("Opening \(path) in main window")
     info.currentURL = url
@@ -476,17 +527,9 @@ class PlayerCore: NSObject {
     miniPlayer.pendingShow = true
     initialWindow.close()
 
-    // If the IINA "Pause" setting is enabled under "When media is opened" then pause mpv playback
-    // before loading the file. Otherwise make sure mpv playback is enabled.
-    let pause = Preference.bool(for: .pauseWhenOpen)
-    mpv.setFlag(MPVOption.PlaybackControl.pause, pause ? true : false, level: .verbose)
-
-    // Normally the display link is started when MainWindowController.windowDidLoad calls initVideo.
-    // However if this player is being reused then the window will have already been loaded and
-    // windowDidLoad will not be called. If playback is not paused make sure the display link is
-    // active.
-    if !pause, mainWindow.loaded {
-      mainWindow.videoView.displayActive()
+    if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
+      log("Pausing playback before running load command")
+      mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
     }
 
     // If this mpv core is being reused icc-profile-auto may have been left set to true. This option
@@ -824,7 +867,6 @@ class PlayerCore: NSObject {
   }
 
   /// Pause playback.
-  ///
   /// - Important: Setting the `pause` property will cause `mpv` to emit a `MPV_EVENT_PROPERTY_CHANGE` event. The
   ///     event will still be emitted even if the `mpv` core is idle. If the setting `Pause when machine goes to sleep` is
   ///     enabled then `PlayerWindowController` will call this method in response to a
@@ -835,10 +877,16 @@ class PlayerCore: NSObject {
   ///     [#4520](https://github.com/iina/iina/issues/4520)
   func pause() {
     guard info.state.active else { return }
+    log("Pausing playback")
     mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
   }
 
+  /// Resume playback.
+  /// - Important: Although primary responsibility for ensuring the display link is running when playback is in progress belongs to
+  ///     the `pauseChanged` method, this method calls `displayActive` to provide more time for the display link to start up.
   func resume() {
+    log("Resuming playback")
+    mainWindow.videoView.displayActive()
     // Restart playback when reached EOF
     if mpv.getFlag(MPVProperty.eofReached) {
       seek(absoluteSecond: 0)
@@ -874,7 +922,10 @@ class PlayerCore: NSObject {
       info.state = .stopping
 
       // Make sure playback is paused to free up machine resources when quitting.
-      mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
+      if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
+        log("Pausing playback before sending stop command")
+        mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
+      }
     }
 
     // Must first stop the background task if it is running.
@@ -1320,7 +1371,7 @@ class PlayerCore: NSObject {
       if code < 0 {
         self.log("Unsupported video: \(url.path)", level: .error)
         DispatchQueue.main.async {
-          Utility.showAlert("unsupported_audio")
+          Utility.showAlert("unsupported_video")
         }
       }
     }
@@ -1334,6 +1385,15 @@ class PlayerCore: NSObject {
           Utility.showAlert("unsupported_audio")
         }
       }
+    }
+  }
+
+  /// Shows the Font Chooser window to select a new font for the player
+  func chooseSubFont() {
+    guard info.state.active else { return }
+    let subFont = mpv.getString(MPVOption.Subtitles.subFont)
+    Utility.quickFontPickerWindow(selecting: subFont) { [self] result in
+      setSubFont(result)
     }
   }
 
@@ -1468,15 +1528,58 @@ class PlayerCore: NSObject {
     postNotification(.iinaPlaylistChanged)
   }
 
+  /// Play the entry at the given position in the playlist.
+  /// - Important: This method will ensure playback is paused before changing the position in the playlist. If playback is not
+  ///     paused, audio can start playing before video is shown. This is most noticeable with high resolution videos encoded with
+  ///     newer high compression codecs (such as AV1), when running on older Macs that lack support for hardware decoding of the
+  ///     codec used. Playback will be started once the video has been loaded and the size of the video is known (unless the "Pause"
+  ///     setting is enabled under "When media is opened"). Playback is only paused when the user manually changes the position in
+  ///     the playlist in order to not disrupt gapless audio.
+  /// - Important: Although primary responsibility for ensuring the display link is running when playback is in progress belongs to
+  ///     the `pauseChanged` method, this method calls `displayActive` to provide more time for the display link to start up
+  ///     expecting that normally playback will be resumed by `notifyWindowVideoSizeChanged` once the file is loaded. Note
+  ///     that when this method pauses playback `pauseChanged` will call `displayIdle`. That is not a problem as that method
+  ///     does not immediately stop the display link. The link will still be running when `notifyWindowVideoSizeChanged`
+  ///     resumes playback.
+  /// - Important: The mpv
+  ///     [playlist-play-index](https://mpv.io/manual/stable/#command-interface-playlist-play-index)
+  ///     playlist manipulation command is intentionally used instead of setting the mpv
+  ///     [playlist-pos](https://mpv.io/manual/stable/#command-interface-playlist-pos) property so that double
+  ///     clicking in the playlist on the entry that is currently playing reloads that entry.
+  /// - Parameter pos: Position of the entry in the playlist to be played.
   func playFileInPlaylist(_ pos: Int) {
-    mpv.setInt(MPVProperty.playlistPos, pos)
+    mainWindow.videoView.displayActive()
+    if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
+      log("Pausing playback before playing entry at index \(pos) in the playlist")
+      mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
+    }
+    mpv.command(.playlistPlayIndex, args: [String(pos)], level: .verbose)
     getPlaylist()
   }
 
+  /// Play the next or the previous entry in the playlist.
+  /// - Important: This method will ensure playback is paused before changing the position in the playlist. If playback is not
+  ///     paused, audio can start playing before video is shown. This is most noticeable with high resolution videos encoded with
+  ///     newer high compression codecs (such as AV1), when running on older Macs that lack support for hardware decoding of the
+  ///     codec used. Playback will be started once the video has been loaded and the size of the video is known (unless the "Pause"
+  ///     setting is enabled under "When media is opened"). Playback is only paused when the user manually changes the position in
+  ///     the playlist in order to not disrupt gapless audio.
+  /// - Important: Although primary responsibility for ensuring the display link is running when playback is in progress belongs to
+  ///     the `pauseChanged` method, this method calls `displayActive` to provide more time for the display link to start up
+  ///     expecting that normally playback will be resumed by `notifyWindowVideoSizeChanged` once the file is loaded. Note
+  ///     that when this method pauses playback `pauseChanged` will call `displayIdle`. That is not a problem as that method
+  ///     does not immediately stop the display link. The link will still be running when `notifyWindowVideoSizeChanged`
+  ///     resumes playback.
+  /// - Parameter nextMedia: When `true` play the next entry in the playlist; otherwise play the previous entry.
   func navigateInPlaylist(nextMedia: Bool) {
     if nextMedia == false && (info.playlist.first?.isPlaying) ?? false {
       seek(absoluteSecond: 0)
     } else {
+      mainWindow.videoView.displayActive()
+      if !mpv.getFlag(MPVOption.PlaybackControl.pause) {
+        log("Pausing playback before playing \(nextMedia ? "next" : "previous") entry in playlist")
+        mpv.setFlag(MPVOption.PlaybackControl.pause, true, level: .verbose)
+      }
       mpv.command(nextMedia ? .playlistNext : .playlistPrev, checkError: false)
     }
   }
@@ -2002,7 +2105,7 @@ class PlayerCore: NSObject {
     // Must force drawing to cover the case where this player was previously used to play a video
     // and is now playing an audio file without an album cover and without using music mode.
     // See issue #5403.
-    mainWindow.forceDraw("file loaded")
+    mainWindow.forceDraw("file loaded", always: true)
 
     // Get video size and set the initial window size
     let width = mpv.getInt(MPVProperty.width)
@@ -2177,6 +2280,11 @@ class PlayerCore: NSObject {
       log("Playback has stopped")
       info.state = .idle
       postNotification(.iinaPlayerStopped)
+      if let pendingUrl {
+        self.pendingUrl = nil
+        log("Processing pending open")
+        open(pendingUrl, shouldAutoLoad: pendingAutoLoad)
+      }
     }
   }
 
@@ -2516,14 +2624,54 @@ class PlayerCore: NSObject {
       AppDelegate.shared.openURLWindow.close()
     }
     if info.state == .loaded {
-      // Normally at this point the file will be playing. However if the IINA "Pause" setting is
-      // enabled under "When media is opened" IINA will have paused playback.
-      info.state =  mpv.getFlag(MPVOption.PlaybackControl.pause) ? .paused : .playing
+      // If the media was loaded manually then playback was paused to avoid audio starting to play
+      // before video is ready to be displayed. Now that the video is ready playback can be resumed
+      // unless the IINA "Pause" setting is enabled under "When media is opened".
+      let paused = mpv.getFlag(MPVOption.PlaybackControl.pause)
+      if paused, !Preference.bool(for: .pauseWhenOpen)  {
+        log("Resuming playback now that file has been loaded")
+        mainWindow.videoView.displayActive()
+        mpv.setFlag(MPVOption.PlaybackControl.pause, false, level: .verbose)
+      }
+      info.state = paused ? .paused : .playing
       syncUI(.playButton)
       if Preference.bool(for: .fullScreenWhenOpen) && !mainWindow.fsState.isFullscreen && !isInMiniPlayer {
         mainWindow.toggleWindowFullScreen()
       }
     }
+  }
+
+  /// Synchronize the video position cached in the `info.videoPosition` property.
+  ///
+  /// This method updates the `PlaybackInfo.videoPosition` property.  If the video is being streamed `videoDuration` will
+  /// also be updated.
+  /// - Important: When the end of a video file is reached mpv does not update the value of the property
+  ///     [time-pos](https://mpv.io/manual/stable/#command-interface-time-pos), leaving it reflecting the position
+  ///     of the last frame of the video. This is especially noticeable if the onscreen controller time labels are configured to show
+  ///     milliseconds. Due to this behavior of the `time-pos` property, this method checks to see of the end of the video has been
+  ///     reached and if so, sets `videoPosition` to match `videoDuration`.
+  private func syncPosition() {
+    if info.isNetworkResource {
+      info.videoDuration?.second = mpv.getDouble(MPVProperty.duration)
+    }
+    let eofReached = mpv.getFlag(MPVProperty.eofReached)
+    if eofReached, let duration = info.videoDuration?.second {
+      info.videoPosition?.second = duration
+    } else {
+      info.videoPosition?.second = mpv.getDouble(MPVProperty.timePos)
+    }
+    info.constrainVideoPosition()
+  }
+
+  /// Synchronize the cached video position if the timer that updates the cache is not running.
+  ///
+  /// When portions of the UI that need the video position are visible (OSC, OSD), `syncUITimer` keeps the
+  /// `info.videoPosition` property synchronized with mpv. Code outside of the UI needs to call this method before accessing
+  /// the position to ensure the cache is up to date when the timer is not running..
+  func syncPositionIfNeeded() {
+    if let syncUITimer, syncUITimer.isValid { return }
+    guard info.state.active else { return }
+    syncPosition()
   }
 
   // difficult to use option set
@@ -2556,20 +2704,7 @@ class PlayerCore: NSObject {
 
     case .time:
       let isNetworkStream = info.isNetworkResource
-      if isNetworkStream {
-        info.videoDuration?.second = mpv.getDouble(MPVProperty.duration)
-      }
-      // When the end of a video file is reached mpv does not update the value of the property
-      // time-pos, leaving it reflecting the position of the last frame of the video. This is
-      // especially noticeable if the onscreen controller time labels are configured to show
-      // milliseconds. Adjust the position if the end of the file has been reached.
-      let eofReached = mpv.getFlag(MPVProperty.eofReached)
-      if eofReached, let duration = info.videoDuration?.second {
-        info.videoPosition?.second = duration
-      } else {
-        info.videoPosition?.second = mpv.getDouble(MPVProperty.timePos)
-      }
-      info.constrainVideoPosition()
+      syncPosition()
       info.videoRemaining?.second = Preference.bool(for: .scaleRemainingTime) ?
         mpv.getDouble(MPVProperty.playtimeRemainingFull) :
         mpv.getDouble(MPVProperty.timeRemainingFull)

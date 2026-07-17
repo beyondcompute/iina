@@ -183,7 +183,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         for (k, v) in strProperties {
           var value = controller.getString(k)
           if value == "" { value = nil }
-          v.stringValue = value ?? "N/A"
+          v.stringValue = value ?? NSLocalizedString("general.na", comment: "N/A")
           self.setLabelColor(v, by: value != nil)
         }
 
@@ -204,7 +204,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         self.trackPopup.removeAllItems()
         var needSeparator = false
         for track in info.videoTracks {
-          self.trackPopup.menu?.addItem(withTitle: "Video" + track.readableTitle,
+          self.trackPopup.menu?.addItem(withTitle: NSLocalizedString("track.video", comment: "Video") + track.readableTitle,
                                    action: nil, tag: nil, obj: track, stateOn: false)
           needSeparator = true
         }
@@ -212,7 +212,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
           self.trackPopup.menu?.addItem(NSMenuItem.separator())
         }
         for track in info.audioTracks {
-          self.trackPopup.menu?.addItem(withTitle: "Audio" + track.readableTitle,
+          self.trackPopup.menu?.addItem(withTitle: NSLocalizedString("track.audio", comment: "Audio") + track.readableTitle,
                                    action: nil, tag: nil, obj: track, stateOn: false)
           needSeparator = true
         }
@@ -220,7 +220,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
           self.trackPopup.menu?.addItem(NSMenuItem.separator())
         }
         for track in info.subTracks {
-          self.trackPopup.menu?.addItem(withTitle: "Subtitle" + track.readableTitle,
+          self.trackPopup.menu?.addItem(withTitle: NSLocalizedString("track.sub", comment: "Subtitle") + track.readableTitle,
                                    action: nil, tag: nil, obj: track, stateOn: false)
         }
         self.trackPopup.selectItem(at: 0)
@@ -249,14 +249,14 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
 
       for (k, v) in dynamicStrProperties {
         let value = controller.getString(k)
-        v.stringValue = value ?? "N/A"
+        v.stringValue = value ?? NSLocalizedString("general.na", comment: "N/A")
         self.setLabelColor(v, by: value != nil)
       }
 
       let sigPeak = controller.getDouble(MPVProperty.videoParamsSigPeak);
       self.vprimariesField.stringValue = sigPeak > 0
         ? "\(controller.getString(MPVProperty.videoParamsPrimaries) ?? "?") / \(controller.getString(MPVProperty.videoParamsGamma) ?? "?") (\(sigPeak > 1 ? "H" : "S")DR)"
-        : "N/A";
+        : NSLocalizedString("general.na", comment: "N/A");
       self.setLabelColor(self.vprimariesField, by: sigPeak > 0)
 
       let player = PlayerCore.lastActive
@@ -279,7 +279,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
           self.vcolorspaceField.stringValue = "Unspecified (SDR)"
         }
       } else {
-        self.vcolorspaceField.stringValue = "N/A"
+        self.vcolorspaceField.stringValue = NSLocalizedString("general.na", comment: "N/A")
       }
       self.setLabelColor(self.vcolorspaceField, by: player.info.state.loaded)
 
@@ -289,7 +289,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
         } else if let swPf = controller.getString(MPVProperty.videoParamsPixelformat) {
           self.vPixelFormat.stringValue = "\(swPf) (SW)"
         } else {
-          self.vPixelFormat.stringValue = "N/A"
+          self.vPixelFormat.stringValue = NSLocalizedString("general.na", comment: "N/A")
         }
       }
       self.setLabelColor(self.vPixelFormat, by: player.info.state.loaded)
@@ -329,7 +329,7 @@ class InspectorWindowController: NSWindowController, NSWindowDelegate, NSTableVi
     ]
 
     for (str, field) in strProperties {
-      field.stringValue = str ?? "N/A"
+      field.stringValue = str ?? NSLocalizedString("general.na", comment: "N/A")
       setLabelColor(field, by: str != nil)
     }
   }
